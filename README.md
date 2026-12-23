@@ -2,7 +2,7 @@
 
 > Startet Tests, merkt sich das Ergebnis und sagt Bescheid, wenn sie fertig sind. Gemacht für die Arbeit mit KI-Agenten.
 
-![Status](https://img.shields.io/badge/Status-Planung-orange)
+![Status](https://img.shields.io/badge/Status-nutzbar-green)
 ![Lizenz](https://img.shields.io/badge/Lizenz-MIT-green)
 
 [English below](#-english)
@@ -11,7 +11,7 @@
 
 Wenn ein Agent dir sagt „starte mal die Tests“, willst du nicht im Terminal sitzen und warten. `testlauf` stellt sich vor jeden Testbefehl, schreibt mit, wie der Lauf ausgeht, und meldet sich, wenn er fertig ist. Der Agent kann mit `testlauf-wait` selbst auf das Ergebnis warten und es auswerten.
 
-## So soll es funktionieren
+## So funktioniert es
 
 ```bash
 testlauf flutter test          # oder: testlauf npm test, testlauf swift test, …
@@ -31,19 +31,32 @@ Pro Lauf eine Zeile in `.superpowers/tests/runs.jsonl`:
 
 ## Grundsätze
 
-- **Eigenständig:** läuft in jedem Repo mit jedem Testbefehl. Es braucht nur eine Shell und `git`.
+- **Eigenständig:** läuft in jedem Repo mit jedem Testbefehl. Es braucht nur `bash` und `git` (`jq` nur für die optionale Paseo-Anbindung).
 - **Zusätze nur, wenn da:** macOS-Mitteilung, Push über [Paseo](https://paseo.sh) und die Anzeige in einem Dashboard greifen nur, wenn das jeweilige Werkzeug vorhanden ist.
-- **Keine persönlichen Daten im Code:** Einstellungen kommen aus Umgebungsvariablen oder `~/.config/testlauf/config`.
+- **Keine persönlichen Daten im Code:** Einstellungen kommen aus Umgebungsvariablen (`TESTLAUF_NOTIFY_MIN`, `TESTLAUF_PASEO`) oder `~/.config/testlauf/config`. Zähler werden für flutter, jest/vitest, pytest, dotnet und swift erkannt, sonst `null`.
 - **Exit-Code bleibt erhalten:** `testlauf` gibt immer den Exit-Code des Testbefehls zurück, CI und Skripte merken keinen Unterschied.
 
-## Installation (geplant)
+## Installation
 
 ```bash
 git clone https://github.com/Burgerlein/testlauf.git
-cd testlauf && ./install.sh     # legt testlauf und testlauf-wait in den PATH
+cd testlauf && ./install.sh     # verlinkt testlauf und testlauf-wait nach ~/.local/bin
 ```
 
-Später auch als Homebrew-Tap.
+### Als Submodule in einem Projekt
+
+```bash
+git submodule add https://github.com/Burgerlein/testlauf.git tools/testlauf
+git commit -m "testlauf als Submodule einbinden"
+
+tools/testlauf/bin/testlauf npm test       # direkt nutzen, ohne Installation
+tools/testlauf/install.sh                  # oder in den PATH verlinken
+```
+
+Wer das Projekt klont: `git clone --recurse-submodules …` (oder nachträglich `git submodule update --init`).
+Update auf die neueste Version: `git submodule update --remote tools/testlauf`.
+
+Rauchtest: `test/run.sh`. Später auch als Homebrew-Tap.
 
 ## Lizenz
 
@@ -64,6 +77,6 @@ testlauf-wait              # waits for the next run in this repo
 - Runs longer than 60 s end with a notification. macOS notifications, [Paseo](https://paseo.sh) push and dashboard integration are optional and only used when available.
 - The exit code of your test command is passed through unchanged.
 
-**Status:** planning, not usable yet.
+**Status:** usable. Install with `./install.sh`, smoke test with `test/run.sh`.
 
 **License:** MIT – free for anyone to use, modify and share, including commercially. See [`LICENSE`](LICENSE).

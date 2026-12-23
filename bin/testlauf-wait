@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# testlauf-wait [poll-sekunden]
+# Wartet, bis der nächste (oder gerade laufende) testlauf-Lauf in diesem Repo fertig ist,
+# und gibt Status und das Ende des Logs aus. Gedacht für KI-Agenten, als Hintergrund-Task.
+set -uo pipefail
+interval="${1:-10}"
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+dir="$root/.superpowers/tests"
+latest="$dir/latest.json"
+since=$(date +%s)
+
+field() { sed -nE "s/.*\"$1\":(\"([^\"]*)\"|([^,}]*)).*/\2\3/p" "$latest"; }
+
+# Nur ein Lauf zählt, der nach dem Start des Wartens fertig wurde – ein altes Ergebnis wird übergangen.
+finished_since() {
+  [ -f "$latest" ] || return 1
+  local fin; fin=$(field finEpoch)
+  [ -n "$fin" ] && [ "$fin" != "null" ] && [ "$fin" -ge "$since" ]
+}
+until finished_since; do sleep "$interval"; done
+
+echo "Tests $(field status) · exit $(field exit) · $(field dauer_s) s · bestanden $(field bestanden) · fehlgeschlagen $(field fehlgeschlagen) · $(field cmd)"
+echo "--- letzte Zeilen aus $dir/$(field log)"
+tail -n 60 "$dir/$(field log)" 2>/dev/null

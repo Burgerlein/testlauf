@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# testlauf <befehl> [argumente …]
+# Führt einen Testbefehl aus, schreibt Status, Zähler und Log nach <repo>/.superpowers/tests/
+# und meldet längere Läufe per Mitteilung. Der Exit-Code des Testbefehls bleibt erhalten.
+set -uo pipefail
+
+[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/testlauf/config" ] && . "${XDG_CONFIG_HOME:-$HOME/.config}/testlauf/config"
+
+if [ $# -eq 0 ]; then
+  echo "Aufruf: testlauf <befehl> [argumente …]   z. B. testlauf npm test" >&2
+  exit 2
+fi
+
+root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+dir="$root/.superpowers/tests"
+notify_min="${TESTLAUF_NOTIFY_MIN:-60}"
+command_line="$*"
+branch=$(git branch --show-current 2>/dev/null || true)
+started=$(date +%s)
+started_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+logname="${started_iso//:/-}.log"
+log="$dir/$logname"
+
+mkdir -p "$dir" || { echo "testlauf: kann $dir nicht anlegen – führe Befehl ohne Protokoll aus" >&2; exec "$@"; }
+
+# .superpowers/ aus dem Git-Status heraushalten, ohne die .gitignore des Projekts anzufassen
+if exclude=$(git rev-parse --git-path info/exclude 2>/dev/null) && [ -n "$exclude" ]; then
+  mkdir -p "$(dirname "$exclude")"
+  grep -qxF '.superpowers/' "$exclude" 2>/dev/null || echo '.superpowers/' >> "$exclude"
+fi
+
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\037'; }
+
+write_latest() { # <status> [dauer] [bestanden] [fehlgeschlagen] [exit]
+  local fin="" now
+  now=$(date +%s)
+  [ "$1" = "laeuft" ] || fin=$now
+  printf '{"status":"%s","cmd":"%s","branch":"%s","start":"%s","startEpoch":%s,"finEpoch":%s,"dauer_s":%s,"bestanden":%s,"fehlgeschlagen":%s,"exit":%s,"log":"%s"}\n' \
+    "$1" "$(json_escape "$command_line")" "$(json_escape "$branch")" "$started_iso" "$started" \
+    "${fin:-null}" "${2:-null}" "${3:-null}" "${4:-null}" "${5:-null}" "$logname" > "$dir/latest.json.tmp" \
+    && mv "$dir/latest.json.tmp" "$dir/latest.json"
+  write_paseo "$@"
+}
+
+# Optional: Paseo-Pille „Tests“, nur wenn Paseo vorhanden ist (oder TESTLAUF_PASEO=1)
+write_paseo() {
+  { [ "${TESTLAUF_PASEO:-}" = "1" ] || command -v paseo >/dev/null 2>&1; } || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  local gitdir st
+  gitdir=$(git rev-parse --absolute-git-dir 2>/dev/null) || return 0
+  case "$1" in laeuft) st=running ;; gruen) st=passed ;; rot) st=failed ;; *) st=aborted ;; esac
+  jq -n --arg status "$st" --arg command "$command_line" --arg branch "$branch" --arg log "$log" \
+    --arg started "$started" --arg finished "$([ "$1" = laeuft ] || date +%s)" --arg exit "${5:-}" '
+    { status: $status, command: $command, branch: $branch,
+      startedAt: ($started | tonumber | todate),
+      finishedAt: (if $finished == "" then null else ($finished | tonumber | todate) end),
+      durationSec: (if $finished == "" then null else (($finished | tonumber) - ($started | tonumber)) end),
+      exitCode: (if $exit == "" then null else ($exit | tonumber) end), log: $log }' \
+    > "$gitdir/paseo-tests.json.tmp" && mv "$gitdir/paseo-tests.json.tmp" "$gitdir/paseo-tests.json"
+}
+
+# Zähler aus der Ausgabe lesen: flutter, jest/vitest, pytest, dotnet, swift. Unbekannt → null.
+parse_counts() { # sets passed, failed
+  passed=null; failed=null
+  local text line n
+  text=$(sed -e $'s/\x1b\\[[0-9;]*[A-Za-z]//g' -e 's/\r/\n/g' "$log" 2>/dev/null)
+  if line=$(printf '%s\n' "$text" | grep -E '^Passed!|^Failed!' | tail -1) && [ -n "$line" ]; then        # dotnet test
+    passed=$(printf '%s' "$line" | sed -nE 's/.*Passed: *([0-9]+).*/\1/p'); failed=$(printf '%s' "$line" | sed -nE 's/.*Failed: *([0-9]+).*/\1/p')
+  elif line=$(printf '%s\n' "$text" | grep -E '^ *Tests:? .*(passed|failed)' | tail -1) && [ -n "$line" ]; then  # jest, vitest
+    passed=$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) passed.*/\1/p'); failed=$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) failed.*/\1/p')
+    [ -z "$passed" ] && passed=$(printf '%s' "$line" | sed -nE 's/^ *Tests:? *([0-9]+) passed.*/\1/p')
+    [ -z "$failed" ] && failed=0
+  elif line=$(printf '%s\n' "$text" | grep -E '^=+ .*(passed|failed).* in [0-9.]+s' | tail -1) && [ -n "$line" ]; then  # pytest
+    passed=$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) passed.*/\1/p'); failed=$(printf '%s' "$line" | sed -nE 's/.*[^0-9]([0-9]+) failed.*/\1/p')
+    [ -z "$passed" ] && passed=0; [ -z "$failed" ] && failed=0
+  elif line=$(printf '%s\n' "$text" | grep -E '^[0-9:]+ \+[0-9]+.*: ' | tail -1) && [ -n "$line" ]; then         # flutter test
+    passed=$(printf '%s' "$line" | sed -nE 's/.*\+([0-9]+).*/\1/p'); failed=$(printf '%s' "$line" | sed -nE 's/.* -([0-9]+).*/\1/p')
+    [ -z "$failed" ] && failed=0
+  elif line=$(printf '%s\n' "$text" | grep -E 'Executed [0-9]+ tests?, with [0-9]+ failures?' | tail -1) && [ -n "$line" ]; then  # swift test
+    n=$(printf '%s' "$line" | sed -nE 's/.*Executed ([0-9]+) test.*/\1/p'); failed=$(printf '%s' "$line" | sed -nE 's/.*with ([0-9]+) failure.*/\1/p')
+    passed=$((n - failed))
+  fi
+  [ -z "${passed:-}" ] && passed=null
+  [ -z "${failed:-}" ] && failed=null
+  return 0
+}
+
+notify() { # <status> <dauer>
+  [ "$2" -ge "$notify_min" ] || return 0
+  local text title="${branch:-Tests}" duration
+  case "$1" in gruen) text="grün" ;; rot) text="rot" ;; *) text="abgebrochen" ;; esac
+  duration=$(printf '%d:%02d' $(($2 / 60)) $(($2 % 60)))
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e "display notification \"Tests $text nach $duration\" with title \"$title\" sound name \"Glass\"" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "$title" "Tests $text nach $duration" >/dev/null 2>&1 || true
+  fi
+}
+
+finish() { # <status> <exit>
+  local dauer=$(($(date +%s) - started))
+  parse_counts
+  write_latest "$1" "$dauer" "$passed" "$failed" "$2"
+  printf '{"ts":"%s","cmd":"%s","status":"%s","dauer_s":%s,"bestanden":%s,"fehlgeschlagen":%s,"log":"%s"}\n' \
+    "$started_iso" "$(json_escape "$command_line")" "$1" "$dauer" "$passed" "$failed" "$logname" >> "$dir/runs.jsonl"
+  notify "$1" "$dauer"
+}
+
+trap 'finish abgebrochen 130; exit 130' INT TERM
+
+write_latest laeuft
+"$@" 2>&1 | tee "$log"
+code=${PIPESTATUS[0]}
+trap - INT TERM
+
+if [ "$code" -eq 0 ]; then finish gruen "$code"; else finish rot "$code"; fi
+exit "$code"
