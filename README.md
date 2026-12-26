@@ -29,6 +29,30 @@ Pro Lauf eine Zeile in `.superpowers/tests/runs.jsonl`:
 {"ts":"2026-12-19T08:41:00Z","cmd":"flutter test","status":"gruen","dauer_s":252,"bestanden":48,"fehlgeschlagen":0,"log":"2026-12-19T08-41-00.log"}
 ```
 
+## Große Suiten: bündeln, betroffene Tests, Wächter
+
+Für Flutter-/Dart-Projekte mit vielen Testdateien. Gemessen in einem Projekt mit 1.315 Testdateien: volle Suite **17:40 → 5:49 min** durch Bündeln; vor dem Merge laufen statt der vollen Suite nur die betroffenen Tests (typisch 1–3 min), die volle Suite übernimmt ein Wächter auf `main`.
+
+| Befehl | Was er tut |
+|---|---|
+| `testlauf-buendel [pfad …]` | Fasst Testdateien je Bereich zu Sammeldateien unter `test/_buendel/` zusammen (`group('<pfad>', main)`) und druckt, was `flutter test` fahren soll. `--aufraeumen` löscht sie wieder. Dateien, die sich im gemeinsamen Prozess stören, stehen in einer Ausnahmeliste und laufen einzeln |
+| `testlauf-betroffen` | Liest die Importe und druckt die Testdateien, die die Änderungen gegen `origin/main` bis zu drei Schritte weit treffen. `VOLL <grund>` bei Dateien, die auf jeden Test wirken (pubspec …), `SUITE <name>` für Zusatz-Suiten |
+| `testlauf-waechter` | Prüft alle 15 min, ob `main` einen neuen Stand hat, und fährt dann die volle Suite — eine je Rechner, die Rechner verständigen sich über einen Zweig `main-lebenszeichen`. Bei Rot sucht er den Verursacher mit `git bisect` und legt eine Karte an; repariert wird nichts. `--einrichten` plant ihn per launchd ein (macOS) |
+
+Eingestellt wird über `.testlauf.conf` im Projekt (Shell-Schnipsel, `KEY="wert"`); die Umgebung geht vor. Die wichtigsten Schlüssel:
+
+```bash
+TESTLAUF_FLUTTER="app"                       # Paket mit test/
+TESTLAUF_PAKETE="meine_app=app/lib"          # package:-Namen → Ordner
+TESTLAUF_QUELLEN="app/lib app/test"          # wo Importe gelesen werden
+TESTLAUF_VOLL_BEI="app/pubspec.yaml app/pubspec.lock"
+TESTLAUF_EINZELN_LISTE=".testlauf-einzeln"   # nicht bündeln
+TESTLAUF_VOLL="…"      # Befehl der vollen Suite (Wächter)
+TESTLAUF_KARTE="…"     # Befehl, der bei Rot eine Karte anlegt (Standard: gh issue create)
+```
+
+Alle Schlüssel stehen im Kopf des jeweiligen Skripts. `test/_buendel/` gehört in die `.gitignore` des Projekts.
+
 ## Grundsätze
 
 - **Eigenständig:** läuft in jedem Repo mit jedem Testbefehl. Es braucht nur `bash` und `git` (`jq` nur für die optionale Paseo-Anbindung).

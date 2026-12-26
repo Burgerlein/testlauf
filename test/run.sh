@@ -23,4 +23,24 @@ check "nicht im git status" "$(git status --porcelain)" ""
 out=$(testlauf-wait 1)
 check "wait meldet grün" "$(printf '%s' "$out" | head -1 | cut -c1-11)" "Tests gruen"
 wait
+
+# --- testlauf-buendel und testlauf-betroffen an einem Wegwerf-Paket --------
+proj=$(mktemp -d); trap 'rm -rf "$tmp" "$proj"' EXIT
+cd "$proj" && git init -q . && git commit -q --allow-empty -m start
+mkdir -p lib test/a test/b
+printf "import 'package:p/basis.dart';\n" > lib/mitte.dart
+printf "// basis\n" > lib/basis.dart
+printf "import 'package:p/mitte.dart';\nvoid main() {}\n" > test/a/eins_test.dart
+printf "void main() {}\n" > test/a/zwei_test.dart
+printf "Future<void> main() async {}\n" > test/b/async_test.dart
+printf "TESTLAUF_PAKETE=\"p=lib\"\n" > .testlauf.conf
+liste=$(testlauf-buendel)
+check "zwei Dateien gebündelt, async einzeln" "$(printf '%s\n' "$liste" | grep -c _buendel)/$(printf '%s\n' "$liste" | grep -c async_test)" "2/1"
+check "group mit Pfad" "$(cat test/_buendel/*.dart | grep -c "group('test/a/")" 2
+testlauf-buendel --aufraeumen
+check "aufgeräumt" "$(ls test/_buendel 2>/dev/null | wc -l | tr -d ' ')" 0
+check "betroffen über zwei Schritte" "$(testlauf-betroffen --dateien lib/basis.dart)" "test/a/eins_test.dart"
+check "Tiefe 1 reicht nicht" "$(testlauf-betroffen --dateien lib/basis.dart --tiefe 1)" ""
+check "Doku trifft nichts" "$(testlauf-betroffen --dateien README.md)" ""
+check "pubspec löst VOLL aus" "$(testlauf-betroffen --dateien pubspec.yaml)" "VOLL pubspec.yaml geändert"
 exit $fail

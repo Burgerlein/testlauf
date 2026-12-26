@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# testlauf-buendel [pfad …]      Testdateien zu Sammeldateien bündeln (Flutter/Dart)
+# testlauf-buendel --aufraeumen  die Sammeldateien wieder löschen
+#
+# Pfade relativ zum Paket (TESTLAUF_FLUTTER, Standard: Repo-Wurzel), Dateien
+# oder Verzeichnisse, Standard `test`. Gedruckt wird, was `flutter test`
+# fahren soll: die Sammeldateien und die Dateien, die einzeln laufen — je
+# eine Zeile, relativ zum Paket. Aufruf etwa:
+#
+#   (cd app && flutter test $(testlauf-buendel test/gym))
+#
+# **Warum:** `flutter test` übersetzt jede Testdatei einzeln und startet je
+# einen Testprozess. Bei über tausend Dateien geht dafür fast die ganze Zeit
+# drauf. Gemessen in einem Flutter-Projekt mit 1.315 Testdateien (warm,
+# gleiche Last): volle Suite 17:40 min einzeln, 5:49 min gebündelt.
+#
+# Eine Sammeldatei importiert die Testdateien mit Präfix und ruft je Datei
+# `group('<pfad>', tN.main)` auf; ein roter Test nennt also weiter seine
+# Datei. Sie liegen unter `<paket>/test/_buendel/`, weil nur unterhalb von
+# `test/` eine `flutter_test_config.dart` greift. Das Verzeichnis gehört in
+# die .gitignore des Projekts und wird nach dem Lauf gelöscht.
+#
+# **Einzeln laufen** Dateien aus TESTLAUF_EINZELN_LISTE (ein Pfad je Zeile,
+# `#` leitet einen Kommentar ein) — meist solche, die globalen Zustand
+# verstellen und im gemeinsamen Prozess andere stören —, außerdem jede Datei
+# ohne synchrones `void main()` (`group` nimmt keinen asynchronen Rumpf) und
+# jede mit Bibliotheks-Anmerkungen wie `@Tags` (gehen beim Import verloren).
+#
+# Höchstens TESTLAUF_BUENDEL_GROESSE Dateien je Bündel (Standard 40), bei
+# wenigen Dateien weniger: Ein Bündel läuft in einem Prozess, und jeder Kern
+# soll eins bekommen (21 Dateien als ein Bündel waren langsamer als einzeln).
+set -euo pipefail
+
+# shellcheck disable=SC1091
+. "$(cd "$(dirname "$0")/.." && pwd)/lib/conf.sh"
+APP="$PROJEKT/$TESTLAUF_FLUTTER"
+ZIEL="$APP/test/_buendel"
+EINZELN_LISTE="$PROJEKT/$TESTLAUF_EINZELN_LISTE"
+GROESSE="$TESTLAUF_BUENDEL_GROESSE"
+
+if [ "${1:-}" = "--aufraeumen" ]; then
+  rm -rf "$ZIEL"
+  exit 0
+fi
+
+[ "$#" -eq 0 ] && set -- test
+
+cd "$APP"
+
+# Alle Testdateien unter den Pfaden, ohne die Sammeldateien selbst.
+DATEIEN=()
+for p in "$@"; do
+  p="${p#"$TESTLAUF_FLUTTER"/}"
+  if [ -d "$p" ]; then
+    while IFS= read -r f; do DATEIEN+=("$f"); done \
+      < <(find "$p" -name '*_test.dart' -not -path 'test/_buendel/*' | LC_ALL=C sort)
+  elif [ -f "$p" ]; then
+    DATEIEN+=("$p")
+  else
+    echo "testbuendel: $p gibt es nicht" >&2
+    exit 2
+  fi
+done
+
+rm -rf "$ZIEL"
+mkdir -p "$ZIEL"
+
+# Was einzeln laufen muss — mit je einem grep über alle Dateien statt drei
+# je Datei; bei 1.315 Dateien und voller Maschine sind das Minuten.
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+printf '%s\n' ${DATEIEN[@]+"${DATEIEN[@]}"} > "$TMP/alle"
+{
+  [ -f "$EINZELN_LISTE" ] && sed 's/#.*//; s/[[:space:]]*$//; /^$/d' "$EINZELN_LISTE"
+  grep -v '^test/' "$TMP/alle" || true
+  # kein synchrones `void main()` → `group` könnte den Rumpf nicht nehmen
+  tr '\n' '\0' < "$TMP/alle" | xargs -0 grep -LE '^(void )?main\(\)' 2>/dev/null || true
+  # Bibliotheks-Anmerkungen gingen beim Import verloren
+  tr '\n' '\0' < "$TMP/alle" | xargs -0 grep -lE '^@(Tags|Skip|TestOn|Timeout|OnPlatform|Retry)\b' 2>/dev/null || true
+} | sort -u > "$TMP/einzeln"
+
+# Gruppen je oberstem Verzeichnis unter test/, Dateien direkt in test/ als
+# „wurzel“. Große Bereiche werden in Stücke zu höchstens $GROESSE geteilt.
+declare -a REIHE=()
+EINZELN=()
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  rest="${f#test/}"
+  case "$rest" in */*) bereich="${rest%%/*}" ;; *) bereich="wurzel" ;; esac
+  echo "$bereich $f"
+done < <(grep -vxFf "$TMP/einzeln" "$TMP/alle" || true) | LC_ALL=C sort > "$TMP/reihe"
+# Nach Bereich sortiert: Dateien direkt in test/ stehen sonst vor und hinter
+# den Verzeichnissen, und das zweite „wurzel_00“ überschriebe das erste.
+while IFS= read -r zeile; do REIHE+=("$zeile"); done < "$TMP/reihe"
+
+# Ein Bündel läuft in einem Prozess. Wenige große Bündel ließen also Kerne
+# brachliegen: `test/ziele` (21 Dateien) war als ein Bündel langsamer als
+# einzeln (226 s gegen 141 s). Deshalb höchstens n/Kerne Dateien je Bündel.
+KERNE="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)"
+ANZAHL="${#REIHE[@]}"
+JE_KERN=$(( (ANZAHL + KERNE - 1) / KERNE ))
+[ "$JE_KERN" -lt 1 ] && JE_KERN=1
+[ "$JE_KERN" -lt "$GROESSE" ] && GROESSE="$JE_KERN"
+while IFS= read -r f; do
+  [ -n "$f" ] && EINZELN+=("$f")
+done < <(grep -xFf "$TMP/einzeln" "$TMP/alle" || true)
+
+schreibe() { # $1 = Name, Rest = Dateien
+  local name="$1"; shift
+  local datei="$ZIEL/${name}_test.dart" i=0 f
+  {
+    echo "// Erzeugt von testlauf-buendel — nicht bearbeiten, nicht committen."
+    echo "// ignore_for_file: library_prefixes, directives_ordering"
+    echo "import 'package:flutter_test/flutter_test.dart';"
+    for f in "$@"; do echo "import '../${f#test/}' as t$i;"; i=$((i + 1)); done
+    echo
+    echo "void main() {"
+    i=0
+    for f in "$@"; do echo "  group('$f', t$i.main);"; i=$((i + 1)); done
+    echo "}"
+  } > "$datei"
+  echo "test/_buendel/${name}_test.dart"
+}
+
+aktuell=""; stueck=0; puffer=()
+leeren() {
+  [ "${#puffer[@]}" -eq 0 ] && return 0
+  schreibe "$(printf '%s_%02d' "$aktuell" "$stueck")" "${puffer[@]}"
+  puffer=()
+  stueck=$((stueck + 1))
+}
+for zeile in ${REIHE[@]+"${REIHE[@]}"}; do
+  bereich="${zeile%% *}"; f="${zeile#* }"
+  if [ "$bereich" != "$aktuell" ]; then
+    leeren; aktuell="$bereich"; stueck=0
+  fi
+  puffer+=("$f")
+  [ "${#puffer[@]}" -ge "$GROESSE" ] && leeren
+done
+leeren
+
+for f in ${EINZELN[@]+"${EINZELN[@]}"}; do echo "$f"; done

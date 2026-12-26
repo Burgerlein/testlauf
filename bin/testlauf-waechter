@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# testlauf-waechter               einmal nachsehen (das ruft launchd auf)
+# testlauf-waechter --einrichten  auf diesem Rechner regelmäßig einplanen (macOS)
+# testlauf-waechter --entfernen   Einplanung wieder löschen
+# testlauf-waechter --status      letzte Einträge auf dem Lebenszeichen-Zweig
+#
+# **Die volle Suite läuft auf main, nicht im Zweig.** Ein Zweig testet vor
+# dem Merge nur, was er trifft (testlauf-betroffen). Der Wächter fährt die
+# volle Suite, sobald TESTLAUF_HAUPTZWEIG einen neuen, noch nicht geprüften
+# Stand hat — höchstens eine je Rechner; mehrere Merges kurz hintereinander
+# ergeben einen Lauf. Das Nachsehen kostet eine Sekunde, alle
+# TESTLAUF_INTERVALL Sekunden (Standard 900). Kein Agent: launchd und Shell.
+#
+# **Die Rechner verständigen sich über TESTLAUF_LZ_ZWEIG** (Standard
+# `main-lebenszeichen`) auf dem Remote — leere Commits, deren Betreff die
+# Auskunft ist; niemand arbeitet auf ihm, niemand merged ihn:
+#
+#   laeuft | <tree> | <commit> | <rechner> | <ISO>
+#   gruen  | <tree> | <commit> | <rechner> | <ISO>
+#   rot    | <tree> | <commit> | <rechner> | <ISO> | #<karte> | <fehler-hash>
+#
+# Der Push ist die Sperre: Wer zwischen fetch und push überholt wird, hört
+# auf und versucht es beim nächsten Mal. Kein --force.
+#
+# **Rot heißt: Karte, nicht Reparatur.** Der Wächter sucht den Commit, der
+# die Tests rot gemacht hat (`git bisect` ab dem letzten grünen Stand, nur
+# die roten Testdateien, einzeln), legt eine Karte an — unter dem Ticket des
+# Verursachers, falls dessen Commit `Ref #N`, `#N …` oder einen Zweig
+# `feature/N-…`/`fix/N-…` nennt — und meldet sich mit einer Mitteilung.
+# Bleibt main mit denselben roten Tests rot, kommt ein Kommentar statt einer
+# zweiten Karte.
+#
+# Geprüft wird in einem eigenen Worktree (TESTLAUF_WAECHTER_DIR), nie im
+# Arbeitsbaum eines Menschen oder Agenten. Protokolle unter
+# `~/Library/Logs/testlauf-<name>/`.
+#
+# Einstellungen (`.testlauf.conf` im Projekt oder Umgebung):
+#
+#   TESTLAUF_VOLL        Befehl für die volle Suite; Exit 0 = grün.
+#                        Standard: gebündelt `flutter test` im Paket
+#   TESTLAUF_GEZIELT     Befehl für einzelne Testdateien (sie werden
+#                        angehängt, relativ zum Paket); Standard
+#                        `flutter test --reporter=failures-only` im Paket
+#   TESTLAUF_BELEGT      Befehl, der mit 0 endet, wenn der Rechner gerade
+#                        eine volle Suite fährt (dann nimmt ein anderer)
+#   TESTLAUF_KARTE       Befehl, der eine Karte anlegt: <titel> <textdatei>
+#                        [<eltern-ticket>]; druckt `#<nr>` oder die URL.
+#                        Standard: `gh issue create`
+#   TESTLAUF_NAME        kurzer Name für Worktree, Protokolle, launchd
+#   TESTLAUF_WAECHTER_DIR  Worktree, Standard ~/.testlauf/<name>-waechter
+#
+# Zum Ausprobieren:
+#   WAECHTER_OHNE_KARTE=1      keine Karte, kein `rot`
+#   WAECHTER_ERZWINGEN=1       prüfen, auch wenn schon geprüft, laufend oder
+#                              der Rechner belegt (schreibt kein `laeuft`)
+#   WAECHTER_SUITE_LOG=<datei> statt der Suite dieses Protokoll auswerten
+#   WAECHTER_GUT=<commit>      Suche ab diesem Stand statt dem letzten grünen
+set -uo pipefail
+
+RECHNER="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+
+# Der Wächter checkt main in seinem Worktree aus — auch sich selbst. Bash
+# liest ein Skript stückweise; ändert sich die Datei mitten im Lauf, liest
+# es Unsinn weiter. Darum läuft immer eine Kopie.
+if [ -z "${WAECHTER_KOPIE:-}" ]; then
+  KOPIE="$(mktemp -t testlauf-waechter)"
+  cp "$0" "$KOPIE"
+  WAECHTER_KOPIE=1 WAECHTER_WERKZEUG="$(cd "$(dirname "$0")/.." && pwd)" exec bash "$KOPIE" "$@"
+fi
+trap 'rm -f "$0"' EXIT
+WERKZEUG="$WAECHTER_WERKZEUG"
+# shellcheck disable=SC1091
+. "$WERKZEUG/lib/conf.sh"
+QUELLE="$PROJEKT"
+ZWEIG_LZ="$TESTLAUF_LZ_ZWEIG"
+HAUPT="$TESTLAUF_HAUPTZWEIG"
+SUCHE_ZURUECK="$TESTLAUF_SUCHE_ZURUECK"
+PAKET="$TESTLAUF_FLUTTER"
+if [ -z "${TESTLAUF_NAME:-}" ]; then
+  TESTLAUF_NAME="$(basename "$(git -C "$QUELLE" remote get-url origin 2>/dev/null || echo "$QUELLE")" .git)"
+fi
+WT="${TESTLAUF_WAECHTER_DIR:-$HOME/.testlauf/$TESTLAUF_NAME-waechter}"
+PLIST_NAME="testlauf.$TESTLAUF_NAME.waechter"
+PLIST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
+LOGS="$HOME/Library/Logs/testlauf-$TESTLAUF_NAME"
+# Pfad des Werkzeugs im Projekt (tools/testlauf/bin/…): Den ruft launchd
+# im Wächter-Worktree auf, der immer auf dem zuletzt geprüften Stand steht.
+WERKZEUG_REL="${WERKZEUG#"$QUELLE"/}/bin/testlauf-waechter"
+
+voll()    { if [ -n "${TESTLAUF_VOLL:-}" ]; then bash -c "$TESTLAUF_VOLL"; else
+  (cd "$PAKET" && flutter test --reporter=failures-only $("$WERKZEUG/bin/testlauf-buendel")); local r=$?
+  "$WERKZEUG/bin/testlauf-buendel" --aufraeumen; return $r; fi; }
+
+jetzt() { date -u +%FT%TZ; }
+log() { echo "$(date +%T) $*"; }
+feld() { printf '%s' "$1" | awk -F' [|] ' -v n="$2" '{print $n}'; }
+
+lz_eintraege() { # jüngste zuerst
+  git -C "$QUELLE" log -50 --format=%s "origin/$ZWEIG_LZ" 2>/dev/null || true
+}
+
+lz_schreiben() { # $1 = Betreff; 0 = geschrieben, 1 = überholt
+  local T C ALT
+  # Probeläufe schreiben nie: Ein falsches `gruen` hielte jeder Rechner für
+  # wahr, und löschen ließe es sich nur mit Force-Push.
+  if [ -n "${WAECHTER_ERZWINGEN:-}${WAECHTER_SUITE_LOG:-}${WAECHTER_OHNE_KARTE:-}" ]; then
+    log "(Probe, nicht geschrieben: $1)"; return 0
+  fi
+  T="$(git -C "$QUELLE" hash-object -t tree /dev/null)"
+  git -C "$QUELLE" fetch -q origin "$ZWEIG_LZ" 2>/dev/null || true
+  if ALT="$(git -C "$QUELLE" rev-parse -q --verify "origin/$ZWEIG_LZ")"; then
+    C="$(git -C "$QUELLE" commit-tree "$T" -p "$ALT" -m "$1")"
+  else
+    C="$(git -C "$QUELLE" commit-tree "$T" -m "$1")"
+  fi
+  git -C "$QUELLE" push -q origin "${C}:refs/heads/$ZWEIG_LZ" 2>/dev/null || return 1
+  git -C "$QUELLE" fetch -q origin "$ZWEIG_LZ" 2>/dev/null || true
+}
+
+einrichten() {
+  mkdir -p "$LOGS" "$(dirname "$PLIST")"
+  # launchd ruft das Skript im Wächter-Worktree auf: Der steht immer auf dem
+  # zuletzt geprüften main und bringt damit die neueste Fassung mit — anders
+  # als ein Arbeitsbaum, der auf irgendeinem Zweig stehen kann.
+  if [ ! -d "$WT" ]; then
+    mkdir -p "$(dirname "$WT")"
+    git -C "$QUELLE" fetch -q origin "$HAUPT"
+    git -C "$QUELLE" worktree add -q --detach "$WT" "origin/$HAUPT" || exit 1
+  fi
+  (cd "$WT" && git submodule update --init --recursive --quiet) || true
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$PLIST_NAME</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$WT/$WERKZEUG_REL</string></array>
+  <key>WorkingDirectory</key><string>$WT</string>
+  <key>StartInterval</key><integer>$TESTLAUF_INTERVALL</integer>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>$PATH</string><key>HOME</key><string>$HOME</string></dict>
+  <key>StandardOutPath</key><string>$LOGS/launchd.log</string>
+  <key>StandardErrorPath</key><string>$LOGS/launchd.log</string>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$PLIST_NAME" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "testlauf-waechter: eingeplant auf $RECHNER, alle $((TESTLAUF_INTERVALL / 60)) min ($PLIST)."
+  echo "  Er ruft $WT/$WERKZEUG_REL auf — dieser Ordner muss bleiben."
+}
+
+case "${1:-}" in
+  --einrichten) einrichten; exit 0 ;;
+  --entfernen)
+    launchctl bootout "gui/$(id -u)/$PLIST_NAME" 2>/dev/null || true
+    rm -f "$PLIST"; echo "testlauf-waechter: Einplanung auf $RECHNER entfernt."; exit 0 ;;
+  --status)
+    git -C "$QUELLE" fetch -q origin "$ZWEIG_LZ" 2>/dev/null || true
+    lz_eintraege | head -15; exit 0 ;;
+  -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+mkdir -p "$LOGS"
+LOG="$LOGS/$(date +%Y-%m-%dT%H-%M-%S).log"
+exec > >(tee -a "$LOG") 2>&1
+# Alte Protokolle nach zwei Wochen weg.
+find "$LOGS" -name '20*.log' -mtime +14 -delete 2>/dev/null || true
+
+# --- Ist etwas zu tun? -----------------------------------------------------
+git -C "$QUELLE" fetch -q origin "$HAUPT" "$ZWEIG_LZ" 2>/dev/null \
+  || git -C "$QUELLE" fetch -q origin "$HAUPT" || { log "fetch gescheitert"; exit 1; }
+COMMIT="$(git -C "$QUELLE" rev-parse origin/$HAUPT)"
+TREE="$(git -C "$QUELLE" rev-parse "origin/$HAUPT^{tree}")"
+KURZ="${COMMIT:0:8}"
+
+while [ -z "${WAECHTER_ERZWINGEN:-}" ] && IFS= read -r e; do
+  [ "$(feld "$e" 2)" = "$TREE" ] || continue
+  case "$(feld "$e" 1)" in
+    gruen|rot) log "$HAUPT $KURZ ist schon geprüft ($(feld "$e" 1), $(feld "$e" 4))."; rm -f "$LOG"; exit 0 ;;
+    laeuft)
+      SEIT="$(date -ju -f %Y-%m-%dT%H:%M:%SZ "$(feld "$e" 5)" +%s 2>/dev/null || echo 0)"
+      if [ $(( $(date +%s) - SEIT )) -lt 5400 ]; then
+        log "$HAUPT $KURZ läuft schon auf $(feld "$e" 4)."; rm -f "$LOG"; exit 0
+      fi ;;
+  esac
+done < <(lz_eintraege)
+
+# Eine volle Suite je Rechner: Fährt dieser Rechner schon eine, nimmt ein
+# anderer den Stand — oder dieser beim nächsten Mal.
+if [ -n "${TESTLAUF_BELEGT:-}" ] && [ -z "${WAECHTER_ERZWINGEN:-}" ] && (cd "$QUELLE" && bash -c "$TESTLAUF_BELEGT") >/dev/null 2>&1; then
+  log "Rechner belegt — nächstes Mal."; rm -f "$LOG"; exit 0
+fi
+
+if [ -z "${WAECHTER_ERZWINGEN:-}" ]; then
+  lz_schreiben "laeuft | $TREE | $COMMIT | $RECHNER | $(jetzt)" \
+    || { log "überholt beim Belegen — nächstes Mal."; exit 0; }
+fi
+log "Prüfe main $KURZ auf $RECHNER."
+
+# --- Worktree ---------------------------------------------------------------
+if [ ! -d "$WT" ]; then
+  git -C "$QUELLE" worktree add -q --detach "$WT" "$COMMIT" || { log "Worktree gescheitert"; exit 1; }
+fi
+cd "$WT" || exit 1
+git checkout -q --force --detach "$COMMIT"
+git submodule update --init --recursive --quiet 2>/dev/null || true
+
+# --- Volle Suite ------------------------------------------------------------
+LAUF="$LOGS/suite-$KURZ.log"
+if [ -n "${WAECHTER_SUITE_LOG:-}" ]; then
+  LAUF="$WAECHTER_SUITE_LOG"; RC=1
+  # Nur die Schlusszeilen zählen: Ein „All tests passed" einer Teilsuite
+  # weiter oben machte im Probelauf ein rotes Protokoll grün.
+  tail -3 "$LAUF" | grep -qE 'Alles grün|All tests passed' && RC=0
+else
+  voll > "$LAUF" 2>&1
+  RC=$?
+fi
+tail -3 "$LAUF"
+git checkout -q -- . 2>/dev/null || true   # pubspec.lock einer anderen Flutter-Fassung
+
+if [ "$RC" -eq 0 ]; then
+  lz_schreiben "gruen | $TREE | $COMMIT | $RECHNER | $(jetzt)" || true
+  log "$HAUPT $KURZ grün."
+  exit 0
+fi
+
+# --- Rot: welche Dateien, welcher Merge? ------------------------------------
+ROTE="$(grep -E '\[E\]$' "$LAUF" | grep -oE 'test/[A-Za-z0-9_/]+_test\.dart' \
+  | grep -v '^test/_buendel/' | sort -u)"
+if [ -z "$ROTE" ]; then
+  ROTE_TEXT="(keine einzelne Testdatei erkennbar — Übersetzungsfehler oder Kern rot, siehe Protokoll)"
+else
+  ROTE_TEXT="$(printf '%s\n' "$ROTE" | sed 's/^/- `/; s/$/`/')"
+fi
+HASH="$(printf '%s' "$ROTE" | shasum | cut -c1-12)"
+log "$HAUPT $KURZ ROT: $(printf '%s\n' "$ROTE" | grep -c . ) Datei(en)."
+
+# Derselbe Fehler wie beim letzten Rot? Dann Kommentar statt neuer Karte.
+LETZT_ROT="$(lz_eintraege | grep -m1 '^rot ' || true)"
+if [ -n "$LETZT_ROT" ] && [ "$(feld "$LETZT_ROT" 7)" = "$HASH" ] && [ -z "${WAECHTER_OHNE_KARTE:-}" ]; then
+  KARTE="$(feld "$LETZT_ROT" 6)"
+  (cd "$QUELLE" && gh issue comment "${KARTE#\#}" --body "Noch rot auf main \`$KURZ\` ($RECHNER, $(date '+%d.%m.%Y %H:%M'))." >/dev/null 2>&1) || true
+  lz_schreiben "rot | $TREE | $COMMIT | $RECHNER | $(jetzt) | $KARTE | $HASH" || true
+  log "Bekannter Fehler, Kommentar an $KARTE."
+  exit 1
+fi
+
+# Verursacher suchen: `git bisect` zwischen dem letzten grünen Stand und
+# jetzt, gefahren werden nur die roten Dateien, einzeln. Nicht über die
+# Merges des ersten Elternteils: Hier mergt jeder `main` in seinen Zweig und
+# schiebt den Zweig dann vorwärts auf main — der erste Elternteil führt
+# deshalb durch Feature-Commits, und der wahre Verursacher steckt im zweiten
+# (im ersten Probelauf landete die Suche auf einem fremden Merge).
+# Ein späteres `rot` für denselben Stand überstimmt ein früheres `gruen`
+# (so lässt sich ein falscher Eintrag berichtigen, ohne zu löschen).
+GRUEN_COMMIT=""; ROT_BAEUME=" "
+while IFS= read -r e; do
+  case "$(feld "$e" 1)" in
+    rot) ROT_BAEUME="$ROT_BAEUME$(feld "$e" 2) "; continue ;;
+    gruen) ;;
+    *) continue ;;
+  esac
+  case "$ROT_BAEUME" in *" $(feld "$e" 2) "*) continue ;; esac
+  c="$(feld "$e" 3)"
+  if git merge-base --is-ancestor "$c" "$COMMIT" 2>/dev/null; then GRUEN_COMMIT="$c"; break; fi
+done < <(lz_eintraege)
+[ -n "${WAECHTER_GUT:-}" ] && GRUEN_COMMIT="$(git rev-parse "$WAECHTER_GUT")"
+if [ -n "$GRUEN_COMMIT" ]; then
+  GUT="$GRUEN_COMMIT"
+  SEIT_TEXT="zwischen dem letzten grünen Stand \`${GUT:0:8}\` und \`$KURZ\`"
+else
+  # Ohne grünen Stand: zwei Tage zurück. 15 Merges reichten im Probelauf
+  # nicht; bisect halbiert, ein paar Schritte mehr kosten wenig.
+  GUT="$(git rev-list -n 1 --before="$SUCHE_ZURUECK" "$COMMIT")"
+  SEIT_TEXT="zwischen \`${GUT:0:8}\` (Stand vor $SUCHE_ZURUECK, kein grüner Stand bekannt) und \`$KURZ\`"
+fi
+
+# Ein Schritt der Suche: 0 = grün, 1 = rot. Eine Datei, die es auf dem
+# Stand noch nicht gibt, kann dort nicht rot sein.
+PROBE="$(mktemp -t waechter-probe)"
+cat > "$PROBE" <<'PROBE_ENDE'
+#!/usr/bin/env bash
+# Ein Commit, der den grünen Stand nicht enthält, liegt auf einem Zweig, der
+# vorher abgezweigt ist — ihm fehlen die Fixes von damals, er kann aus einem
+# ganz anderen Grund rot sein. bisect überspringt ihn (125). Ohne das landete
+# der Probelauf am 26.12.2026 auf einem reinen Entwurfs-Commit.
+git merge-base --is-ancestor "$GUT" HEAD || exit 125
+# `git bisect run` reicht GIT_DIR & Co. weiter. Flutter liest seine eigene
+# Version über git — mit unserem GIT_DIR meldete es „0.0.0-unknown", baute
+# sein Werkzeug neu und scheiterte an der Paketauflösung (26.12.2026).
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+DA=""; for f in $ROTE; do [ -f "$PAKET/$f" ] && DA="$DA $f"; done
+R=0
+if [ -n "$DA" ]; then
+  if [ -n "${TESTLAUF_GEZIELT:-}" ]; then
+    bash -c "$TESTLAUF_GEZIELT \"\$@\"" _ $DA >> "$SUCHLOG" 2>&1 || R=1
+  else
+    (cd "$PAKET" && flutter test --reporter=failures-only $DA) >> "$SUCHLOG" 2>&1 || R=1
+  fi
+fi
+git checkout -q -- . 2>/dev/null   # z. B. pubspec.lock, sonst verweigert bisect den nächsten Schritt
+rm -rf "$PAKET/test/_buendel"
+exit $R
+PROBE_ENDE
+chmod +x "$PROBE"
+export ROTE GUT PAKET TESTLAUF_GEZIELT SUCHLOG="$LOGS/suche-$KURZ.log"
+: > "$SUCHLOG"
+
+VERURSACHER=""
+if [ -n "$ROTE" ] && [ -n "$GUT" ]; then
+  git checkout -q --force --detach "$GUT"
+  if "$PROBE"; then
+    git bisect start "$COMMIT" "$GUT" >> "$SUCHLOG" 2>&1
+    git bisect run "$PROBE" >> "$SUCHLOG" 2>&1
+    VERURSACHER="$(git rev-parse -q --verify refs/bisect/bad 2>/dev/null || true)"
+    git bisect reset >> "$SUCHLOG" 2>&1
+  else
+    SEIT_TEXT="$SEIT_TEXT — schon \`${GUT:0:8}\` ist rot, der Fehler ist älter"
+  fi
+  git checkout -q --force --detach "$COMMIT"
+fi
+rm -f "$PROBE"
+
+if [ -n "$VERURSACHER" ]; then
+  V_BETREFF="$(git log -1 --format=%s "$VERURSACHER")"
+  if git rev-parse -q --verify "$VERURSACHER^2" >/dev/null; then
+    # Ein Merge, meist „Merge … origin/main into fix/42-…": Das Ticket
+    # steht im Zweignamen, nicht in den Commits, die er hereinbringt.
+    V_TICKET="$(printf '%s' "$V_BETREFF" | grep -oE '(feature|fix)/[0-9]+' | tail -1 | tr -dc 0-9)"
+  else
+    V_TICKET="$(git log -1 --format=%B "$VERURSACHER" | grep -oE 'Ref #[0-9]+|^#[0-9]+' | head -1 | tr -dc 0-9)"
+  fi
+  V_TEXT="\`${VERURSACHER:0:8}\` „${V_BETREFF}“${V_TICKET:+ (Ref #${V_TICKET})}"
+else
+  V_TICKET=""
+  V_TEXT="nicht gefunden (die roten Dateien sind einzeln überall grün, oder der Fehler ist älter als der Suchbereich)"
+fi
+
+ERSTE="$(printf '%s\n' "$ROTE" | head -1)"; ERSTE="${ERSTE:-Suite}"
+TITEL="$HAUPT rot: $(basename "$ERSTE" .dart)"
+KORPUS="$(mktemp)"
+cat > "$KORPUS" <<EOF
+Gefunden vom Wächter (testlauf-waechter) auf **$RECHNER**, $(date '+%d.%m.%Y %H:%M'), main \`$KURZ\`.
+
+**Rote Testdateien:**
+$ROTE_TEXT
+
+**Verursacher:** $V_TEXT
+
+Gesucht mit \`git bisect\` $SEIT_TEXT, gefahren nur die roten Dateien, einzeln. Protokoll: \`$SUCHLOG\`
+
+Protokoll auf $RECHNER: \`$LAUF\`
+
+Repariert wird nicht automatisch. Wer die Karte nimmt, startet einen fix/-Zweig.
+
+**Fertig, wenn:** der Wächter $HAUPT wieder grün meldet (\`testlauf-waechter --status\`).
+EOF
+
+if [ -n "${WAECHTER_OHNE_KARTE:-}" ]; then
+  log "WAECHTER_OHNE_KARTE — Karte wäre: $TITEL"; cat "$KORPUS"
+  rm -f "$KORPUS"
+  exit 1
+fi
+
+if [ -n "${TESTLAUF_KARTE:-}" ]; then
+  AUSGABE="$(cd "$QUELLE" && bash -c "$TESTLAUF_KARTE \"\$@\"" _ "$TITEL" "$KORPUS" ${V_TICKET:+"$V_TICKET"} 2>&1)"
+else
+  AUSGABE="$(cd "$QUELLE" && gh issue create --title "$TITEL" --body-file "$KORPUS" 2>&1)"
+  AUSGABE="#${AUSGABE##*/}"
+fi
+rm -f "$KORPUS"
+KARTE="$(printf '%s' "$AUSGABE" | grep -oE '#[0-9]+' | head -1)"
+log "Karte: ${KARTE:-(nicht angelegt: $AUSGABE)}"
+lz_schreiben "rot | $TREE | $COMMIT | $RECHNER | $(jetzt) | ${KARTE:-#?} | $HASH" || true
+osascript -e "display notification \"$TITEL ${KARTE:-}\" with title \"$TESTLAUF_NAME: $HAUPT ist rot\"" 2>/dev/null || true
+exit 1

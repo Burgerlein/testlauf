@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""testlauf-betroffen — welche Tests eine Änderung trifft (Flutter/Dart).
+
+    testlauf-betroffen                  gegen den Abzweig von TESTLAUF_BASIS
+    testlauf-betroffen --basis <ref>    gegen einen anderen Stand
+    testlauf-betroffen --dateien a b    statt git diff: diese Pfade
+    testlauf-betroffen --tiefe 5        weiter durch die Importkette
+
+Druckt eine Zeile je Auskunft:
+
+    VOLL <grund>        die ganze Suite muss laufen
+    SUITE <name>        eine Zusatz-Suite muss laufen (TESTLAUF_SUITEN)
+    test/…_test.dart    eine Testdatei, relativ zum Paket (TESTLAUF_FLUTTER)
+
+Nichts gedruckt heißt: kein Test betroffen (etwa reine Doku-Änderungen).
+
+**Wie:** Aus allen `import`/`export`/`part`-Zeilen unter TESTLAUF_QUELLEN
+entsteht ein Graph „wer hängt von wem ab". Von jeder geänderten Datei geht
+es rückwärts durch ihn, höchstens TESTLAUF_TIEFE Schritte (Standard 3), und
+jede Testdatei, die dabei erreicht wird, ist betroffen — auch über
+Testhilfen. Ein Schritt ist eine Kante: Ein Test, der die geänderte Datei
+selbst importiert, ist einen Schritt entfernt.
+
+**Warum begrenzt:** In einer gewachsenen App hängt über die Importkette oft
+alles an allem — ein Datenbank-Modul, das über zwei Ecken einen Schirm
+importiert, reicht. Gemessen in einem Projekt mit 1.315 Testdateien,
+betroffene Dateien im Median (90 %-Wert) über 40 zufällige Bibliotheken:
+1 Schritt 2 (51), 2 Schritte 15 (91), 3 Schritte 40 (275), unbegrenzt
+1.147 (1.149). Was weiter weg hängt, fängt die volle Suite auf main
+(testlauf-waechter); ob alles übersetzt, sagt `dart analyze`.
+
+**Die volle Suite** lösen die Dateien in TESTLAUF_VOLL_BEI aus (pubspec,
+flutter_test_config.dart …): Sie wirken auf jeden Test, ohne importiert zu
+werden. **Assets** treffen die Dateien, deren Quelltext den Dateinamen nennt.
+**Nur im Arbeitsbaum geändert** zählen die Dateien in
+TESTLAUF_LOKAL_IGNORIEREN nicht — etwa eine pubspec.lock, die `flutter test`
+auf einem Rechner mit anderer Flutter-Fassung umschreibt.
+
+Einstellungen (in `.testlauf.conf` oder der Umgebung), Beispiel:
+
+    TESTLAUF_FLUTTER="app"
+    TESTLAUF_PAKETE="meine_app=app/lib kern=packages/kern/lib"
+    TESTLAUF_QUELLEN="app/lib app/test packages/kern/lib"
+    TESTLAUF_VOLL_BEI="app/pubspec.yaml app/pubspec.lock app/test/flutter_test_config.dart"
+    TESTLAUF_SUITEN="KERN=packages/kern/"
+    TESTLAUF_LOKAL_IGNORIEREN="app/pubspec.lock"
+    TESTLAUF_ASSETS="app/assets/"
+"""
+
+import argparse
+import os
+import re
+import shlex
+import subprocess
+import sys
+from collections import defaultdict, deque
+
+WURZEL = subprocess.run(
+    ["git", "rev-parse", "--show-toplevel"],
+    capture_output=True, text=True, check=True,
+).stdout.strip()
+
+
+def einstellungen():
+    """`.testlauf.conf` (KEY="wert"-Zeilen) lesen; die Umgebung geht vor."""
+    werte = {}
+    pfad = os.path.join(WURZEL, ".testlauf.conf")
+    if os.path.exists(pfad):
+        with open(pfad, encoding="utf-8") as f:
+            for zeile in f:
+                zeile = zeile.strip()
+                if not zeile or zeile.startswith("#") or "=" not in zeile:
+                    continue
+                k, _, v = zeile.partition("=")
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[len("export "):].strip()
+                try:
+                    teile = shlex.split(v, comments=True)
+                except ValueError:
+                    teile = [v]
+                werte[k] = " ".join(teile)
+    for k, v in os.environ.items():
+        if k.startswith("TESTLAUF_"):
+            werte[k] = v
+    return werte
+
+
+E = einstellungen()
+FLUTTER = E.get("TESTLAUF_FLUTTER", ".").rstrip("/")
+PRAEFIX = "" if FLUTTER in ("", ".") else FLUTTER + "/"
+PAKETE = dict(p.split("=", 1) for p in E.get("TESTLAUF_PAKETE", "").split() if "=" in p)
+QUELLEN = E.get("TESTLAUF_QUELLEN", f"{PRAEFIX}lib {PRAEFIX}test").split()
+VOLL_BEI = E.get("TESTLAUF_VOLL_BEI", f"{PRAEFIX}pubspec.yaml {PRAEFIX}pubspec.lock "
+                 f"{PRAEFIX}test/flutter_test_config.dart").split()
+SUITEN = [s.split("=", 1) for s in E.get("TESTLAUF_SUITEN", "").split() if "=" in s]
+LOKAL_IGNORIEREN = set(E.get("TESTLAUF_LOKAL_IGNORIEREN", "").split())
+ASSETS = E.get("TESTLAUF_ASSETS", f"{PRAEFIX}assets/")
+TESTS = f"{PRAEFIX}test/"
+BUENDEL = f"{PRAEFIX}test/_buendel/"
+DIREKTIVE = re.compile(r"""^\s*(?:import|export|part)\s+(.*)""")
+ZEICHENKETTE = re.compile(r"""['"]([^'"]+\.dart)['"]""")
+
+
+def git(*args):
+    return subprocess.run(
+        ["git", *args], cwd=WURZEL, capture_output=True, text=True, check=True
+    ).stdout
+
+
+def geaenderte_dateien(basis):
+    try:
+        abzweig = git("merge-base", basis, "HEAD").strip()
+    except subprocess.CalledProcessError:
+        sys.exit(f"testlauf-betroffen: Stand {basis} unbekannt (git fetch?)")
+    dateien = set(git("diff", "--name-only", f"{abzweig}...HEAD").split())
+    # Nur im Arbeitsbaum geändert zählen TESTLAUF_LOKAL_IGNORIEREN nicht.
+    dateien |= set(git("diff", "--name-only", "HEAD").split()) - LOKAL_IGNORIEREN
+    dateien |= set(git("ls-files", "--others", "--exclude-standard").split())
+    return dateien
+
+
+def auflösen(von, ziel):
+    """Pfad einer Direktive → Repo-Pfad, oder None, wenn außerhalb."""
+    if ziel.startswith("dart:"):
+        return None
+    if ziel.startswith("package:"):
+        paket, _, rest = ziel[len("package:"):].partition("/")
+        basis = PAKETE.get(paket)
+        return os.path.normpath(os.path.join(basis, rest)) if basis else None
+    return os.path.normpath(os.path.join(os.path.dirname(von), ziel))
+
+
+def baue_graph():
+    """abhängige[x] = Dateien, die x importieren, exportieren oder als part
+    einbinden — also neu geprüft werden müssen, wenn x sich ändert."""
+    abhaengige = defaultdict(set)
+    alle = []
+    for quelle in QUELLEN:
+        for ordner, _, namen in os.walk(os.path.join(WURZEL, quelle)):
+            for name in namen:
+                if not name.endswith(".dart"):
+                    continue
+                pfad = os.path.relpath(os.path.join(ordner, name), WURZEL)
+                if pfad.startswith(BUENDEL):
+                    continue
+                alle.append(pfad)
+                with open(os.path.join(WURZEL, pfad), encoding="utf-8",
+                          errors="replace") as f:
+                    for zeile in f:
+                        m = DIREKTIVE.match(zeile)
+                        if not m or m.group(1).startswith("of "):
+                            continue
+                        # Auch bedingte Importe: jede .dart-Zeichenkette zählt.
+                        for ziel in ZEICHENKETTE.findall(m.group(1)):
+                            z = auflösen(pfad, ziel)
+                            if z:
+                                abhaengige[z].add(pfad)
+    return abhaengige, alle
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--basis", default=E.get("TESTLAUF_BASIS", "origin/main"))
+    ap.add_argument("--dateien", nargs="*")
+    ap.add_argument("--tiefe", type=int,
+                    default=int(E.get("TESTLAUF_TIEFE", "3")))
+    args = ap.parse_args()
+
+    dateien = set(args.dateien) if args.dateien is not None \
+        else geaenderte_dateien(args.basis)
+
+    for d in sorted(dateien):
+        if d in VOLL_BEI:
+            print(f"VOLL {d} geändert")
+            return
+
+    abhaengige, alle = baue_graph()
+    start = {d for d in dateien if d.endswith(".dart")}
+
+    # Assets: wer den Dateinamen nennt, gilt als abhängig.
+    assets = [d for d in dateien if ASSETS and d.startswith(ASSETS)]
+    if assets:
+        namen = {os.path.basename(a) for a in assets}
+        for pfad in alle:
+            if pfad.endswith(".g.dart"):
+                continue
+            with open(os.path.join(WURZEL, pfad), encoding="utf-8",
+                      errors="replace") as f:
+                inhalt = f.read()
+            if any(n in inhalt for n in namen):
+                start.add(pfad)
+
+    tiefe = {x: 0 for x in start}
+    schlange = deque(start)
+    while schlange:
+        x = schlange.popleft()
+        if tiefe[x] >= args.tiefe:
+            continue
+        for y in abhaengige.get(x, ()):
+            if y not in tiefe:
+                tiefe[y] = tiefe[x] + 1
+                schlange.append(y)
+    gesehen = tiefe
+
+    for name, praefix in SUITEN:
+        if any(d.startswith(praefix) for d in dateien):
+            print(f"SUITE {name}")
+    for pfad in sorted(gesehen):
+        if (pfad.startswith(TESTS) and pfad.endswith("_test.dart")
+                and os.path.exists(os.path.join(WURZEL, pfad))):
+            print(pfad[len(PRAEFIX):])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:  # `| head` liest nicht zu Ende
+        sys.stderr.close()
