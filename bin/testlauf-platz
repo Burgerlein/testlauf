@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# testlauf-platz — fährt einen Befehl erst, wenn auf diesem Rechner ein
+# Testplatz frei ist.
+#
+#   testlauf-platz <befehl> [argumente…]
+#   testlauf-platz --status        wer gerade welchen Platz hält
+#   testlauf-platz --je-lauf       wie viele Prozesse ein Lauf nehmen soll
+#
+# **Warum:** Laufen viele Agenten auf einem Rechner, startet jeder seine
+# Tests mit so vielen Prozessen, wie der Rechner Kerne hat. Sieben Läufe
+# gleichzeitig füllen den Speicher, der Rechner lagert aus, und ein Lauf, der
+# allein sechs Minuten braucht, braucht siebzig. Weniger Läufe nacheinander
+# sind schneller als viele nebeneinander.
+#
+# Plätze gelten rechnerweit, über alle Worktrees und Projekte des Nutzers
+# (`/tmp/testlauf-plaetze-<uid>`). Ein Platz ist ein Verzeichnis mit der PID
+# des Halters; `mkdir` ist atomar. Stirbt der Halter, ist der Platz frei.
+#
+# Einstellungen (Umgebung):
+#   TESTLAUF_PLAETZE   Anzahl Plätze, Standard 2
+#   TESTLAUF_VORRANG=1 eigener Platz außer der Reihe (für den Wächter auf
+#                      main): wartet nicht auf die normalen Plätze, nur auf
+#                      einen anderen Vorrang-Lauf
+#   TESTLAUF_OHNE_PLATZ=1  Befehl sofort fahren, ohne Platz
+set -euo pipefail
+
+PLAETZE="${TESTLAUF_PLAETZE:-2}"
+ORT="${TESTLAUF_PLATZ_ORT:-/tmp/testlauf-plaetze-$(id -u)}"
+KERNE="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)"
+mkdir -p "$ORT"
+
+je_lauf() { local j=$(( KERNE / PLAETZE )); [ "$j" -lt 1 ] && j=1; echo "$j"; }
+
+frei_machen() { # $1 = Platzverzeichnis; räumt ihn weg, wenn sein Halter tot ist
+  local pid
+  pid="$(cat "$1/pid" 2>/dev/null || true)"
+  if [ -z "$pid" ]; then
+    # Gerade erst angelegt, PID noch nicht geschrieben: nur sehr alte räumen.
+    [ -n "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rm -rf "$1"
+    return 0
+  fi
+  kill -0 "$pid" 2>/dev/null || rm -rf "$1"
+}
+
+status() {
+  local p
+  for p in "$ORT"/*/; do
+    [ -d "$p" ] || continue
+    frei_machen "${p%/}"
+    [ -d "$p" ] && printf '%s  pid %s  seit %s  %s\n' "$(basename "$p")" \
+      "$(cat "$p/pid" 2>/dev/null)" "$(cat "$p/seit" 2>/dev/null)" "$(cat "$p/wer" 2>/dev/null)"
+  done
+  return 0
+}
+
+case "${1:-}" in
+  --status) status; exit 0 ;;
+  --je-lauf) je_lauf; exit 0 ;;
+  ""|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+if [ -n "${TESTLAUF_OHNE_PLATZ:-}" ]; then exec "$@"; fi
+
+if [ -n "${TESTLAUF_VORRANG:-}" ]; then NAMEN=(vorrang); else
+  NAMEN=(); for ((i = 1; i <= PLAETZE; i++)); do NAMEN+=("platz-$i"); done; fi
+
+MEIN=""
+aufraeumen() { [ -n "$MEIN" ] && rm -rf "$MEIN"; return 0; }
+trap aufraeumen EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+GEMELDET=""
+while [ -z "$MEIN" ]; do
+  for n in "${NAMEN[@]}"; do
+    [ -d "$ORT/$n" ] && frei_machen "$ORT/$n"
+    if mkdir "$ORT/$n" 2>/dev/null; then
+      MEIN="$ORT/$n"
+      echo $$ > "$MEIN/pid"
+      date -u +%FT%TZ > "$MEIN/seit"
+      echo "$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")" > "$MEIN/wer"
+      break
+    fi
+  done
+  if [ -z "$MEIN" ]; then
+    if [ -z "$GEMELDET" ]; then
+      echo "testlauf: alle ${#NAMEN[@]} Testplätze belegt, warte …" >&2
+      status | sed 's/^/  /' >&2
+      GEMELDET=1
+    fi
+    sleep 5
+  fi
+done
+[ -n "$GEMELDET" ] && echo "testlauf: Platz frei ($(basename "$MEIN")), los." >&2
+
+# Nicht exec: der Platz gehört dieser Shell und wird beim Ende freigegeben.
+"$@"

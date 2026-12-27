@@ -83,6 +83,9 @@ WT="${TESTLAUF_WAECHTER_DIR:-$HOME/.testlauf/$TESTLAUF_NAME-waechter}"
 PLIST_NAME="testlauf.$TESTLAUF_NAME.waechter"
 PLIST="$HOME/Library/LaunchAgents/$PLIST_NAME.plist"
 LOGS="$HOME/Library/Logs/testlauf-$TESTLAUF_NAME"
+# Der Wächter wartet nicht hinter den Agenten: eigener Testplatz außer der
+# Reihe (testlauf-platz), auch für die Verursachersuche.
+export TESTLAUF_VORRANG=1
 # Pfad des Werkzeugs im Projekt (tools/testlauf/bin/…): Den ruft launchd
 # im Wächter-Worktree auf, der immer auf dem zuletzt geprüften Stand steht.
 WERKZEUG_REL="${WERKZEUG#"$QUELLE"/}/bin/testlauf-waechter"

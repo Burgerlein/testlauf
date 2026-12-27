@@ -43,4 +43,22 @@ check "betroffen über zwei Schritte" "$(testlauf-betroffen --dateien lib/basis.
 check "Tiefe 1 reicht nicht" "$(testlauf-betroffen --dateien lib/basis.dart --tiefe 1)" ""
 check "Doku trifft nichts" "$(testlauf-betroffen --dateien README.md)" ""
 check "pubspec löst VOLL aus" "$(testlauf-betroffen --dateien pubspec.yaml)" "VOLL pubspec.yaml geändert"
+# --- testlauf-platz ---------------------------------------------------------
+export TESTLAUF_PLAETZE=1 TESTLAUF_PLATZ_ORT="$tmp/plaetze"
+check "je Lauf alle Kerne bei einem Platz" "$(testlauf-platz --je-lauf)" "$(sysctl -n hw.ncpu 2>/dev/null || nproc)"
+testlauf-platz sh -c 'exit 3' 2>/dev/null; check "Exit-Code kommt durch" "$?" 3
+start=$(date +%s)
+testlauf-platz sleep 2 & p1=$!
+sleep 0.5
+testlauf-platz true 2>/dev/null
+check "zweiter Lauf wartet auf den Platz" "$(( $(date +%s) - start >= 2 ))" 1
+wait $p1
+testlauf-platz sleep 2 & p1=$!
+sleep 0.5
+start=$(date +%s)
+TESTLAUF_VORRANG=1 testlauf-platz true
+check "Vorrang wartet nicht" "$(( $(date +%s) - start < 2 ))" 1
+wait $p1
+check "Plätze wieder frei" "$(testlauf-platz --status)" ""
+unset TESTLAUF_PLAETZE TESTLAUF_PLATZ_ORT
 exit $fail

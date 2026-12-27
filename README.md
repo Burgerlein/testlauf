@@ -35,6 +35,7 @@ Für Flutter-/Dart-Projekte mit vielen Testdateien. Gemessen in einem Projekt mi
 
 | Befehl | Was er tut |
 |---|---|
+| `testlauf-platz <befehl …>` | Fährt den Befehl erst, wenn auf dem Rechner einer von `TESTLAUF_PLAETZE` (Standard 2) Testplätzen frei ist, rechnerweit über alle Worktrees. `--je-lauf` nennt den Kernanteil je Lauf (für `--concurrency`), `--status` die Halter. `TESTLAUF_VORRANG=1` (der Wächter) nimmt einen eigenen Platz außer der Reihe. Viele Läufe nebeneinander füllen den Speicher; nacheinander sind sie schneller |
 | `testlauf-buendel [pfad …]` | Fasst Testdateien je Bereich zu Sammeldateien unter `test/_buendel/` zusammen (`group('<pfad>', main)`) und druckt, was `flutter test` fahren soll. `--aufraeumen` löscht sie wieder. Dateien, die sich im gemeinsamen Prozess stören, stehen in einer Ausnahmeliste und laufen einzeln |
 | `testlauf-betroffen` | Liest die Importe und druckt die Testdateien, die die Änderungen gegen `origin/main` bis zu drei Schritte weit treffen. `VOLL <grund>` bei Dateien, die auf jeden Test wirken (pubspec …), `SUITE <name>` für Zusatz-Suiten |
 | `testlauf-waechter` | Prüft alle 15 min, ob `main` einen neuen Stand hat, und fährt dann die volle Suite — eine je Rechner, die Rechner verständigen sich über einen Zweig `main-lebenszeichen`. Bei Rot sucht er den Verursacher mit `git bisect` und legt eine Karte an; repariert wird nichts. `--einrichten` plant ihn per launchd ein (macOS) |
