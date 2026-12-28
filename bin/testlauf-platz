@@ -5,6 +5,15 @@
 #   testlauf-platz <befehl> [argumente…]
 #   testlauf-platz --status        wer gerade welchen Platz hält
 #   testlauf-platz --je-lauf       wie viele Prozesse ein Lauf nehmen soll
+#   testlauf-platz --haenger [--nur-zeigen]
+#                                  verwaiste Testprozesse (Elternprozess 1)
+#                                  beenden, die länger als das Limit laufen
+#
+# **Kein Lauf länger als eine Stunde** (Tim, 28.12.2026, REPIT #1738). Ein
+# Testlauf, der so lange braucht, hängt; er hält einen Platz, Speicher und
+# beim Wächter die Prüfung von main fest. Nach TESTLAUF_HOECHSTENS Sekunden
+# wird der ganze Prozessbaum beendet (TERM, nach 10 s KILL), die Ausgabe
+# empfiehlt einen Neustart, Exit 124. Das gilt auch mit TESTLAUF_OHNE_PLATZ.
 #
 # **Warum:** Laufen viele Agenten auf einem Rechner, startet jeder seine
 # Tests mit so vielen Prozessen, wie der Rechner Kerne hat. Sieben Läufe
@@ -21,11 +30,13 @@
 #   TESTLAUF_VORRANG=1 eigener Platz außer der Reihe (für den Wächter auf
 #                      main): wartet nicht auf die normalen Plätze, nur auf
 #                      einen anderen Vorrang-Lauf
-#   TESTLAUF_OHNE_PLATZ=1  Befehl sofort fahren, ohne Platz
+#   TESTLAUF_OHNE_PLATZ=1  Befehl sofort fahren, ohne Platz (Zeitlimit gilt)
+#   TESTLAUF_HOECHSTENS  Zeitlimit je Lauf in Sekunden, Standard 3600
 set -euo pipefail
 
 PLAETZE="${TESTLAUF_PLAETZE:-2}"
 ORT="${TESTLAUF_PLATZ_ORT:-/tmp/testlauf-plaetze-$(id -u)}"
+HOECHSTENS="${TESTLAUF_HOECHSTENS:-3600}"
 KERNE="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 8)"
 mkdir -p "$ORT"
 
@@ -53,25 +64,54 @@ status() {
   return 0
 }
 
+sekunden() { # ps-etime [[dd-]hh:]mm:ss → Sekunden
+  local t="$1" d=0 h=0 m s
+  case "$t" in *-*) d="${t%%-*}"; t="${t#*-}" ;; esac
+  IFS=: read -r a b c <<<"$t"
+  if [ -n "${c:-}" ]; then h=$a; m=$b; s=$c; else m=$a; s=$b; fi
+  echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
+}
+
+# Verwaiste Testprozesse: Elternprozess 1 (der Lauf, der sie gestartet hat,
+# ist weg), länger als das Limit. Nur Testprozesse — kein Analyseserver,
+# kein `flutter run`.
+haenger() {
+  local pid ppid etime cmd n=0
+  while read -r pid ppid etime cmd; do
+    [ "$ppid" = 1 ] || continue
+    printf '%s' "$cmd" | grep -qE 'flutter_tester|flutter_tools\.snapshot test|/dart(vm)? .*[ ]test( |$)' || continue
+    [ "$(sekunden "$etime")" -gt "$HOECHSTENS" ] || continue
+    n=$((n + 1))
+    echo "testlauf: verwaister Testprozess $pid, läuft seit $etime: $(printf '%s' "$cmd" | cut -c1-120)"
+    [ -n "${NUR_ZEIGEN:-}" ] || { kill -TERM "$pid" 2>/dev/null; sleep 2; kill -KILL "$pid" 2>/dev/null || true; }
+  done < <(ps -Ao pid=,ppid=,etime=,command=)
+  [ "$n" -gt 0 ] || echo "testlauf: keine verwaisten Testprozesse."
+  return 0
+}
+
 case "${1:-}" in
   --status) status; exit 0 ;;
   --je-lauf) je_lauf; exit 0 ;;
-  ""|-h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --haenger) [ "${2:-}" = --nur-zeigen ] && NUR_ZEIGEN=1; haenger; exit 0 ;;
+  ""|-h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
-
-if [ -n "${TESTLAUF_OHNE_PLATZ:-}" ]; then exec "$@"; fi
 
 if [ -n "${TESTLAUF_VORRANG:-}" ]; then NAMEN=(vorrang); else
   NAMEN=(); for ((i = 1; i <= PLAETZE; i++)); do NAMEN+=("platz-$i"); done; fi
 
-MEIN=""
-aufraeumen() { [ -n "$MEIN" ] && rm -rf "$MEIN"; return 0; }
+MEIN=""; KIND=""; AUFSICHT=""
+aufraeumen() {
+  [ -n "$AUFSICHT" ] && kill -- -"$AUFSICHT" 2>/dev/null
+  [ -n "$KIND" ] && kill -TERM -- -"$KIND" 2>/dev/null
+  [ -n "$MEIN" ] && rm -rf "$MEIN"; return 0
+}
 trap aufraeumen EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 GEMELDET=""
-while [ -z "$MEIN" ]; do
+[ -n "${TESTLAUF_OHNE_PLATZ:-}" ] && GEMELDET=frei
+while [ -z "$MEIN" ] && [ "$GEMELDET" != frei ]; do
   for n in "${NAMEN[@]}"; do
     [ -d "$ORT/$n" ] && frei_machen "$ORT/$n"
     if mkdir "$ORT/$n" 2>/dev/null; then
@@ -91,7 +131,24 @@ while [ -z "$MEIN" ]; do
     sleep 5
   fi
 done
-[ -n "$GEMELDET" ] && echo "testlauf: Platz frei ($(basename "$MEIN")), los." >&2
+[ -n "$MEIN" ] && [ -n "$GEMELDET" ] && echo "testlauf: Platz frei ($(basename "$MEIN")), los." >&2
 
 # Nicht exec: der Platz gehört dieser Shell und wird beim Ende freigegeben.
-"$@"
+# Der Befehl bekommt eine eigene Prozessgruppe (set -m), damit das Zeitlimit
+# den ganzen Baum trifft — flutter test startet je Datei einen flutter_tester.
+MARKE="$(mktemp -t testlauf-limit)"; rm -f "$MARKE"
+set -m
+"$@" & KIND=$!
+( sleep "$HOECHSTENS"; touch "$MARKE"; kill -TERM -- -"$KIND" 2>/dev/null
+  sleep 10; kill -KILL -- -"$KIND" 2>/dev/null ) >/dev/null 2>&1 & AUFSICHT=$!
+set +m
+R=0; wait "$KIND" || R=$?
+KIND=""
+kill -- -"$AUFSICHT" 2>/dev/null || true; AUFSICHT=""
+if [ -f "$MARKE" ]; then
+  rm -f "$MARKE"
+  echo "testlauf: ABGEBROCHEN nach $((HOECHSTENS / 60)) min — der Lauf hing ($*)." >&2
+  echo "testlauf: Empfehlung: Lauf neu starten. Hängt er wieder, die zuletzt laufende Testdatei einzeln prüfen (TESTLAUF_EINZELN=1)." >&2
+  exit 124
+fi
+exit "$R"

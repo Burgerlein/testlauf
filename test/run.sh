@@ -60,5 +60,17 @@ TESTLAUF_VORRANG=1 testlauf-platz true
 check "Vorrang wartet nicht" "$(( $(date +%s) - start < 2 ))" 1
 wait $p1
 check "Plätze wieder frei" "$(testlauf-platz --status)" ""
+
+# --- Zeitlimit (#1738) ------------------------------------------------------
+out=$(TESTLAUF_HOECHSTENS=2 testlauf-platz sh -c 'sleep 47 & sleep 47' 2>&1); rc=$?
+check "Hänger endet mit 124" "$rc" 124
+check "Hänger empfiehlt Neustart" "$(printf '%s' "$out" | grep -c 'neu starten')" 1
+sleep 1
+check "Prozessbaum beendet" "$(pgrep -f 'sleep 47' | wc -l | tr -d ' ')" 0
+check "Platz nach Abbruch frei" "$(testlauf-platz --status)" ""
+TESTLAUF_HOECHSTENS=5 testlauf-platz sh -c 'exit 5'
+check "Exit unter dem Limit durchgereicht" "$?" 5
+TESTLAUF_OHNE_PLATZ=1 TESTLAUF_HOECHSTENS=1 testlauf-platz sleep 47 2>/dev/null
+check "Limit auch ohne Platz" "$?" 124
 unset TESTLAUF_PLAETZE TESTLAUF_PLATZ_ORT
 exit $fail

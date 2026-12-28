@@ -18,6 +18,17 @@
 #   laeuft | <tree> | <commit> | <rechner> | <ISO>
 #   gruen  | <tree> | <commit> | <rechner> | <ISO>
 #   rot    | <tree> | <commit> | <rechner> | <ISO> | #<karte> | <fehler-hash>
+#   abgebrochen | <tree> | <commit> | <rechner> | <ISO>
+#
+# Geprüft wird nur `origin/<hauptzweig>`, nie ein lokaler Zweig: Was nicht
+# gepusht ist, sehen die anderen Rechner nicht, also prüft es auch keiner.
+#
+# **Hänger** (REPIT #1738): Jeder Testlauf endet nach TESTLAUF_HOECHSTENS
+# Sekunden (testlauf-platz, Standard 1 h) mit Exit 124. Für den Wächter heißt
+# das `abgebrochen`, nicht `rot` — keine Suche, keine Karte, eine Mitteilung.
+# Derselbe Stand wird einmal neu versucht; ist er zweimal abgebrochen, bleibt
+# er liegen. Außerdem räumt jeder Durchgang verwaiste Testprozesse ab
+# (`testlauf-platz --haenger`).
 #
 # Der Push ist die Sperre: Wer zwischen fetch und push überholt wird, hört
 # auf und versucht es beim nächsten Mal. Kein --force.
@@ -171,6 +182,14 @@ exec > >(tee -a "$LOG") 2>&1
 # Alte Protokolle nach zwei Wochen weg.
 find "$LOGS" -name '20*.log' -mtime +14 -delete 2>/dev/null || true
 
+# --- Hänger abräumen --------------------------------------------------------
+HAENGER="$("$WERKZEUG/bin/testlauf-platz" --haenger 2>&1)"
+if ! printf '%s' "$HAENGER" | grep -q 'keine verwaisten'; then
+  log "$HAENGER"
+  osascript -e "display notification \"$(printf '%s\n' "$HAENGER" | grep -c verwaist) verwaiste Testprozesse beendet\" with title \"$TESTLAUF_NAME: Hänger abgeräumt\"" 2>/dev/null || true
+  BEHALTEN=1
+fi
+
 # --- Ist etwas zu tun? -----------------------------------------------------
 git -C "$QUELLE" fetch -q origin "$HAUPT" "$ZWEIG_LZ" 2>/dev/null \
   || git -C "$QUELLE" fetch -q origin "$HAUPT" || { log "fetch gescheitert"; exit 1; }
@@ -181,11 +200,17 @@ KURZ="${COMMIT:0:8}"
 while [ -z "${WAECHTER_ERZWINGEN:-}" ] && IFS= read -r e; do
   [ "$(feld "$e" 2)" = "$TREE" ] || continue
   case "$(feld "$e" 1)" in
-    gruen|rot) log "$HAUPT $KURZ ist schon geprüft ($(feld "$e" 1), $(feld "$e" 4))."; rm -f "$LOG"; exit 0 ;;
+    gruen|rot) log "$HAUPT $KURZ ist schon geprüft ($(feld "$e" 1), $(feld "$e" 4))."; [ -n "${BEHALTEN:-}" ] || rm -f "$LOG"; exit 0 ;;
+    abgebrochen)
+      if [ "$(lz_eintraege | grep -c "^abgebrochen | $TREE ")" -ge 2 ]; then
+        log "$HAUPT $KURZ ist zweimal abgebrochen (hängt) — liegt, bis main weiterzieht."
+        [ -n "${BEHALTEN:-}" ] || rm -f "$LOG"; exit 0
+      fi
+      break ;;
     laeuft)
       SEIT="$(date -ju -f %Y-%m-%dT%H:%M:%SZ "$(feld "$e" 5)" +%s 2>/dev/null || echo 0)"
       if [ $(( $(date +%s) - SEIT )) -lt 5400 ]; then
-        log "$HAUPT $KURZ läuft schon auf $(feld "$e" 4)."; rm -f "$LOG"; exit 0
+        log "$HAUPT $KURZ läuft schon auf $(feld "$e" 4)."; [ -n "${BEHALTEN:-}" ] || rm -f "$LOG"; exit 0
       fi ;;
   esac
 done < <(lz_eintraege)
@@ -193,7 +218,7 @@ done < <(lz_eintraege)
 # Eine volle Suite je Rechner: Fährt dieser Rechner schon eine, nimmt ein
 # anderer den Stand — oder dieser beim nächsten Mal.
 if [ -n "${TESTLAUF_BELEGT:-}" ] && [ -z "${WAECHTER_ERZWINGEN:-}" ] && (cd "$QUELLE" && bash -c "$TESTLAUF_BELEGT") >/dev/null 2>&1; then
-  log "Rechner belegt — nächstes Mal."; rm -f "$LOG"; exit 0
+  log "Rechner belegt — nächstes Mal."; [ -n "${BEHALTEN:-}" ] || rm -f "$LOG"; exit 0
 fi
 
 if [ -z "${WAECHTER_ERZWINGEN:-}" ]; then
@@ -223,6 +248,13 @@ else
 fi
 tail -3 "$LAUF"
 git checkout -q -- . 2>/dev/null || true   # pubspec.lock einer anderen Flutter-Fassung
+
+if [ "$RC" -eq 124 ]; then
+  lz_schreiben "abgebrochen | $TREE | $COMMIT | $RECHNER | $(jetzt)" || true
+  log "$HAUPT $KURZ ABGEBROCHEN: Die Suite hing länger als das Limit — beim nächsten Mal noch ein Versuch."
+  osascript -e "display notification \"$HAUPT $KURZ: Suite nach Zeitlimit abgebrochen\" with title \"$TESTLAUF_NAME: Testlauf hing\"" 2>/dev/null || true
+  exit 1
+fi
 
 if [ "$RC" -eq 0 ]; then
   lz_schreiben "gruen | $TREE | $COMMIT | $RECHNER | $(jetzt)" || true
